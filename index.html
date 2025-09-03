@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Pixel Distance on Image</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    :root {
+      --text:#111; --muted:#666; --line:#ddd; --bg:#fff;
+      --btn:#4a90e2; --btn-hover:#357ABD; --btn-muted:#f3f4f6;
+    }
+    * { box-sizing:border-box; }
+    body { margin:0; padding:28px 16px; font:14px/1.5 system-ui, -apple-system, Segoe UI, Roboto, Arial; color:var(--text); background:var(--bg); }
+    .wrap { max-width:980px; margin:0 auto; text-align:center; }
+    h1 { margin:0 0 18px; font-size:32px; font-weight:800; letter-spacing:.2px; }
+
+    /* Toolbar */
+    .toolbar { display:flex; flex-wrap:wrap; gap:12px; align-items:center; justify-content:center; margin-bottom:12px; }
+    .btn {
+      appearance:none; border:none; padding:8px 14px; border-radius:10px; cursor:pointer;
+      font-weight:700; transition:background .15s ease, transform .02s ease;
+    }
+    .btn.primary { background:var(--btn); color:#fff; }
+    .btn.primary:hover { background:var(--btn-hover); }
+    .btn.secondary { background:var(--btn-muted); color:#222; border:1px solid var(--line); }
+    .btn.secondary:hover { background:#e9eaee; }
+    .btn:active { transform:translateY(1px); }
+    .btn[disabled] { opacity:.6; cursor:not-allowed; }
+
+    .file-label { position:relative; display:inline-block; }
+    .file-input { position:absolute; inset:0; opacity:0; cursor:pointer; }
+    .filename { color:var(--muted); font-size:13px; min-width:160px; display:inline-block; text-align:left; }
+
+    /* Stage (canvas card) */
+    .stage-wrap { display:flex; justify-content:center; margin-top:6px; }
+    .stage {
+      border:1px solid var(--line); border-radius:12px; padding:12px; background:#fff;
+      box-shadow:0 2px 8px rgba(0,0,0,.06); display:inline-block;
+    }
+    #canvas {
+      display:block; margin:0 auto; cursor:crosshair; border-radius:6px;
+      border:1px dashed #d8dbe1; max-width:95vw; height:auto;
+    }
+    .row { display:flex; align-items:center; justify-content:space-between; gap:10px; margin-top:10px; min-width:320px; }
+    #result { font-weight:800; }
+    #coords { color:var(--muted); font-size:13px; }
+
+    /* History */
+    #history {
+      margin:18px auto 0; background:#fafafa; border:1px solid var(--line);
+      border-radius:12px; padding:8px; max-height:260px; overflow:auto; text-align:left; width:min(900px,95vw);
+    }
+    #history h3 { margin:4px 8px 8px; font-size:14px; color:#333; }
+    #history p {
+      margin:0; padding:8px 10px; border-top:1px solid #eee; font-size:13.5px;
+      display:flex; justify-content:space-between; gap:8px;
+    }
+    #history p:first-of-type { border-top:none; }
+    .pill { background:#eef4ff; color:#2a5bb3; border:1px solid #dbe6ff; padding:2px 8px; border-radius:999px; font-size:12px; }
+
+    @media (max-width:640px){ h1{font-size:22px;} }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>Click two points on the image to measure pixel distance (Press R to reset)</h1>
+
+    <div class="toolbar">
+      <!-- Custom Upload -->
+      <label class="file-label">
+        <span class="btn primary">Upload Image</span>
+        <input id="file" class="file-input" type="file" accept="image/png,image/jpeg,image/webp" />
+      </label>
+      <span id="file-name" class="filename">No file chosen</span>
+
+      <button id="btnCsv" class="btn secondary" disabled>Download History CSV</button>
+      <button id="btnClear" class="btn secondary">Clear All</button>
+    </div>
+
+    <div class="stage-wrap">
+      <div class="stage">
+        <canvas id="canvas"></canvas>
+        <div class="row">
+          <div id="result">Please upload an image first</div>
+          <div id="coords">x: — , y: —</div>
+        </div>
+      </div>
+    </div>
+
+    <div id="history">
+      <h3>History</h3>
+      <!-- Entries injected here -->
+    </div>
+  </div>
+
+  <script>
+    const fileInput  = document.getElementById("file");
+    const fileNameEl = document.getElementById("file-name");
+    const btnCsv     = document.getElementById("btnCsv");
+    const btnClear   = document.getElementById("btnClear");
+    const canvas     = document.getElementById("canvas");
+    const ctx        = canvas.getContext("2d");
+    const resultBox  = document.getElementById("result");
+    const coordsBox  = document.getElementById("coords");
+    const historyBox = document.getElementById("history");
+
+    let img = null, imgW = 0, imgH = 0;
+    let points = [];      // current measurement (0..2)
+    let segments = [];    // history
+    let hoverPos = null;  // for guide line
+
+    // DPR-aware canvas setup (keeps points crisp on high DPI)
+    function setupCanvasForImage(w, h) {
+      const dpr = window.devicePixelRatio || 1;
+      canvas.width  = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
+      canvas.style.width  = w + "px";   // CSS size (may be scaled down by max-width)
+      canvas.style.height = h + "px";
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.imageSmoothingEnabled = false;
+    }
+
+    function drawDot(x, y, color) {
+      ctx.beginPath();
+      ctx.arc(Math.round(x), Math.round(y), 2, 0, Math.PI * 2);
+      ctx.fillStyle = color;
+      ctx.fill();
+    }
+
+    function redraw() {
+      if (!img) { ctx.clearRect(0,0,canvas.width,canvas.height); return; }
+      ctx.clearRect(0,0,canvas.width,canvas.height);
+      ctx.drawImage(img, 0, 0, imgW, imgH);
+
+      // History segments
+      ctx.lineWidth = 2; ctx.strokeStyle = "black";
+      for (const seg of segments) {
+        ctx.beginPath();
+        ctx.moveTo(Math.round(seg.p1.x), Math.round(seg.p1.y));
+        ctx.lineTo(Math.round(seg.p2.x), Math.round(seg.p2.y));
+        ctx.stroke();
+        drawDot(seg.p1.x, seg.p1.y, "blue");
+        drawDot(seg.p2.x, seg.p2.y, "red");
+      }
+
+      // Temp points
+      if (points.length >= 1) drawDot(points[0].x, points[0].y, "blue");
+      if (points.length === 2) {
+        drawDot(points[1].x, points[1].y, "red");
+        ctx.beginPath();
+        ctx.moveTo(Math.round(points[0].x), Math.round(points[0].y));
+        ctx.lineTo(Math.round(points[1].x), Math.round(points[1].y));
+        ctx.strokeStyle = "black";
+        ctx.stroke();
+      }
+
+      // Guide line (rubber-band) from first point to cursor
+      if (points.length === 1 && hoverPos) {
+        ctx.save();
+        ctx.setLineDash([6, 4]);
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = "rgba(0,0,0,.65)";
+        ctx.beginPath();
+        ctx.moveTo(Math.round(points[0].x), Math.round(points[0].y));
+        ctx.lineTo(Math.round(hoverPos.x), Math.round(hoverPos.y));
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    function renderHistory() {
+      // keep title, clear entries
+      [...historyBox.querySelectorAll("p")].forEach(n => n.remove());
+      segments.forEach((s, i) => {
+        const p = document.createElement("p");
+        const left = document.createElement("span");
+        left.textContent = `#${i+1} Distance: ${s.distance.toFixed(2)} px`;
+        const badge = document.createElement("span");
+        badge.className = "pill"; badge.textContent = "Saved";
+        p.append(left, badge);
+        historyBox.appendChild(p);
+      });
+    }
+
+    function resetAll() {
+      points = []; segments = []; hoverPos = null;
+      btnCsv.disabled = true;
+      resultBox.innerText = "Canvas cleared. Click two points to measure again.";
+      renderHistory(); redraw();
+    }
+
+    // Load image
+    fileInput.addEventListener("change", e => {
+      const file = e.target.files?.[0];
+      fileNameEl.textContent = file ? file.name : "No file chosen";
+      if (!file) return;
+
+      const reader = new FileReader();
+      reader.onload = () => {
+        img = new Image();
+        img.onload = () => {
+          imgW = img.naturalWidth; imgH = img.naturalHeight;
+          setupCanvasForImage(imgW, imgH);
+          points = []; segments = []; hoverPos = null; btnCsv.disabled = true;
+          resultBox.innerText = `Image loaded: ${imgW} × ${imgH} px. Click two points to measure.`;
+          renderHistory(); redraw();
+        };
+        img.src = reader.result;
+      };
+      reader.readAsDataURL(file);
+    });
+
+    // Helpers
+    function toImageCoords(evt) {
+      const rect = canvas.getBoundingClientRect();
+      return {
+        x: (evt.clientX - rect.left) * (imgW / rect.width),
+        y: (evt.clientY - rect.top)  * (imgH / rect.height)
+      };
+    }
+
+    // Live coords & guide line
+    canvas.addEventListener("mousemove", e => {
+      if (!img) { coordsBox.textContent = "x: — , y: —"; return; }
+      const { x, y } = toImageCoords(e);
+      coordsBox.textContent = `x: ${Math.round(x)}, y: ${Math.round(y)}`;
+      if (points.length === 1) { hoverPos = { x, y }; redraw(); }
+    });
+    canvas.addEventListener("mouseleave", () => {
+      if (!img) return;
+      coordsBox.textContent = "x: — , y: —";
+      if (points.length === 1) { hoverPos = null; redraw(); }
+    });
+
+    // Click to place points
+    canvas.addEventListener("mousedown", e => {
+      if (!img) { resultBox.innerText = "Please upload an image first"; return; }
+      const { x, y } = toImageCoords(e);
+      points.push({ x, y });
+
+      if (points.length === 2) {
+        const dx = points[1].x - points[0].x;
+        const dy = points[1].y - points[0].y;
+        const distance = Math.hypot(dx, dy);
+        const text = `Distance: ${distance.toFixed(2)} px`;
+        resultBox.innerText = text;
+
+        segments.push({ p1:{...points[0]}, p2:{...points[1]}, distance });
+        btnCsv.disabled = segments.length === 0;
+        points = []; hoverPos = null;
+        renderHistory();
+      }
+      redraw();
+    });
+
+    // Clear (button + R key)
+    btnClear.addEventListener("click", resetAll);
+    window.addEventListener("keydown", e => { if (e.key === "r" || e.key === "R") resetAll(); });
+
+    // Download CSV (index, distance)
+    btnCsv.addEventListener("click", () => {
+      if (segments.length === 0) return;
+      const rows = [["index","distance"]];
+      segments.forEach((s, i) => rows.push([i + 1, s.distance.toFixed(2)]));
+      const csv = rows.map(r => r.join(",")).join("\n");
+      const blob = new Blob(["\uFEFF" + csv], { type: "text/csv;charset=utf-8" });
+      const stamp = new Date().toISOString().replace(/[-:]/g,"").slice(0,15);
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = `measurements_${stamp}.csv`;
+      document.body.appendChild(a); a.click(); a.remove();
+      URL.revokeObjectURL(a.href);
+    });
+
+    // Initial
+    redraw();
+  </script>
+</body>
+</html>
